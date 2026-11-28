@@ -407,8 +407,10 @@ func validateLeafNodeProxyOptions(remote *RemoteLeafOpts) ([]string, error) {
 		return warnings, fmt.Errorf("invalid proxy URL: %v", err)
 	}
 
-	if proxyURL.Scheme != "http" && proxyURL.Scheme != "https" {
-		return warnings, fmt.Errorf("proxy URL scheme must be http or https, got: %s", proxyURL.Scheme)
+	switch proxyURL.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return warnings, fmt.Errorf("proxy URL scheme must be http, https, socks5 or socks5h, got: %s", proxyURL.Scheme)
 	}
 
 	if proxyURL.Host == _EMPTY_ {
@@ -429,6 +431,11 @@ func validateLeafNodeProxyOptions(remote *RemoteLeafOpts) ([]string, error) {
 
 	if (remote.Proxy.Username == _EMPTY_) != (remote.Proxy.Password == _EMPTY_) {
 		return warnings, fmt.Errorf("proxy username and password must both be specified or both be empty")
+	}
+
+	// SOCKS5 length-prefixes the credentials with a single byte (RFC 1929).
+	if isSOCKS5ProxyScheme(proxyURL.Scheme) && (len(remote.Proxy.Username) > 255 || len(remote.Proxy.Password) > 255) {
+		return warnings, fmt.Errorf("socks5 proxy username and password must be at most 255 bytes")
 	}
 
 	for _, remoteURL := range remote.URLs {
@@ -640,8 +647,11 @@ func proxyDialAddress(u *url.URL) string {
 	if u.Port() != _EMPTY_ {
 		return u.Host
 	}
-	if u.Scheme == "https" {
+	switch u.Scheme {
+	case "https":
 		return net.JoinHostPort(u.Hostname(), "443")
+	case "socks5", "socks5h":
+		return net.JoinHostPort(u.Hostname(), "1080")
 	}
 	return net.JoinHostPort(u.Hostname(), "80")
 }
@@ -848,6 +858,12 @@ func connectToRemoteLeafNode(s *Server, remote *leafNodeCfg, firstConnect bool) 
 	// Capture proxy configuration once before the loop with proper locking
 	remote.RLock()
 	proxyURL := remote.Proxy.URL
+	var proxyScheme string
+	if proxyURL != _EMPTY_ {
+		if pu, perr := url.Parse(proxyURL); perr == nil {
+			proxyScheme = pu.Scheme
+		}
+	}
 	proxyUsername := remote.Proxy.Username
 	proxyPassword := remote.Proxy.Password
 	proxyTimeout := remote.Proxy.Timeout
@@ -879,7 +895,14 @@ func connectToRemoteLeafNode(s *Server, remote *leafNodeCfg, firstConnect bool) 
 
 	for s.isRunning() && !s.isLameDuckMode() && remote.stillValid() {
 		rURL := remote.pickNextURL()
-		url, err := s.getRandomIP(resolver, rURL.Host, nil)
+		var url string
+		var err error
+		if proxyScheme == "socks5h" {
+			// The proxy resolves the hostname.
+			url = rURL.Host
+		} else {
+			url, err = s.getRandomIP(resolver, rURL.Host, nil)
+		}
 		if err == nil {
 			var ipStr string
 			if url != rURL.Host {
@@ -894,12 +917,17 @@ func connectToRemoteLeafNode(s *Server, remote *leafNodeCfg, firstConnect bool) 
 
 				// Check if proxy is configured
 				if proxyURL != _EMPTY_ {
-					// Read per attempt so that a reloaded proxy TLS config is picked up.
-					remote.RLock()
-					proxyTLSConfig, proxyTLSTimeout := remote.Proxy.TLSConfig, secondsToDuration(remote.Proxy.TLSTimeout)
-					remote.RUnlock()
-					// Remote URLs always have a port, see setBaselineOptions.
-					conn, err = establishHTTPProxyTunnel(proxyURL, rURL.Host, proxyTimeout, proxyUsername, proxyPassword, proxyTLSConfig, proxyTLSTimeout)
+					if isSOCKS5ProxyScheme(proxyScheme) {
+						// The target is the resolved IP for socks5, or the hostname for socks5h.
+						conn, err = establishSOCKS5ProxyTunnel(proxyURL, url, proxyTimeout, proxyUsername, proxyPassword)
+					} else {
+						// Read per attempt so that a reloaded proxy TLS config is picked up.
+						remote.RLock()
+						proxyTLSConfig, proxyTLSTimeout := remote.Proxy.TLSConfig, secondsToDuration(remote.Proxy.TLSTimeout)
+						remote.RUnlock()
+						// Remote URLs always have a port, see setBaselineOptions.
+						conn, err = establishHTTPProxyTunnel(proxyURL, rURL.Host, proxyTimeout, proxyUsername, proxyPassword, proxyTLSConfig, proxyTLSTimeout)
+					}
 				} else {
 					// Direct connection
 					conn, err = dialer("tcp", url, dialTimeout)

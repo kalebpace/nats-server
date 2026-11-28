@@ -301,9 +301,9 @@ type RemoteLeafOpts struct {
 		NoMasking   bool `json:"-"`
 	}
 
-	// HTTP proxy configuration, used for all remote URLs
+	// HTTP or SOCKS5 proxy configuration, used for all remote URLs
 	Proxy struct {
-		// URL of the HTTP proxy server (e.g., "http://proxy.example.com:8080")
+		// URL of the proxy server (e.g., "http://proxy.example.com:8080" or "socks5://localhost:1080")
 		URL string `json:"-"`
 		// Username for proxy authentication
 		Username string `json:"-"`

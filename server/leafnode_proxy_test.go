@@ -14,14 +14,19 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -763,7 +768,7 @@ func TestLeafNodeHttpProxyValidationProgrammatic(t *testing.T) {
 				opts.LeafNode.Remotes[0].Proxy.URL = "ftp://proxy.example.com:21"
 				return opts
 			},
-			err: errors.New("proxy URL scheme must be http or https"),
+			err: errors.New("proxy URL scheme must be http, https, socks5 or socks5h"),
 		},
 		{
 			name: "empty proxy URL - no validation performed",
@@ -1407,4 +1412,664 @@ func TestLeafNodeHttpsProxyTLSReload(t *testing.T) {
 	err := spoke.Reload()
 	require_Error(t, err)
 	require_Contains(t, err.Error(), "only the proxy TLS configuration can be changed")
+}
+
+type socks5Request struct {
+	atyp byte
+	host string
+	port int
+}
+
+// testSOCKS5Proxy is a minimal RFC 1928/1929 proxy for testing.
+type testSOCKS5Proxy struct {
+	listener net.Listener
+	port     int
+	username string
+	password string
+
+	// hostOverrides maps a requested host to the address actually dialed.
+	hostOverrides map[string]string
+	// forceRep, when non-zero, is sent as the REP code instead of connecting.
+	forceRep byte
+	// neverReply makes the proxy accept connections and stay silent.
+	neverReply bool
+	// extraBytes are sent in the same write as the successful CONNECT reply.
+	extraBytes []byte
+
+	mu    sync.Mutex
+	last  *socks5Request
+	conns []net.Conn
+}
+
+func createTestSOCKS5Proxy(t *testing.T, username, password string) *testSOCKS5Proxy {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require_NoError(t, err)
+	p := &testSOCKS5Proxy{
+		listener: l,
+		port:     l.Addr().(*net.TCPAddr).Port,
+		username: username,
+		password: password,
+	}
+	t.Cleanup(p.stop)
+	return p
+}
+
+func (p *testSOCKS5Proxy) start() {
+	go func() {
+		for {
+			conn, err := p.listener.Accept()
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			p.conns = append(p.conns, conn)
+			p.mu.Unlock()
+			go p.handleConnection(conn)
+		}
+	}()
+}
+
+func (p *testSOCKS5Proxy) stop() {
+	p.listener.Close()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		c.Close()
+	}
+}
+
+func (p *testSOCKS5Proxy) addr() string {
+	return fmt.Sprintf("127.0.0.1:%d", p.port)
+}
+
+func (p *testSOCKS5Proxy) url() string {
+	return "socks5://" + p.addr()
+}
+
+func (p *testSOCKS5Proxy) lastRequest() *socks5Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.last
+}
+
+func (p *testSOCKS5Proxy) handleConnection(conn net.Conn) {
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(conn, hdr); err != nil || hdr[0] != 5 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return
+	}
+	offers := func(m byte) bool {
+		for _, o := range methods {
+			if o == m {
+				return true
+			}
+		}
+		return false
+	}
+
+	requireAuth := p.username != _EMPTY_ || p.password != _EMPTY_
+	switch {
+	case requireAuth && offers(0x02):
+		conn.Write([]byte{5, 0x02})
+		ver := make([]byte, 2)
+		if _, err := io.ReadFull(conn, ver); err != nil || ver[0] != 1 {
+			return
+		}
+		user := make([]byte, int(ver[1])+1)
+		if _, err := io.ReadFull(conn, user); err != nil {
+			return
+		}
+		pass := make([]byte, user[ver[1]])
+		if _, err := io.ReadFull(conn, pass); err != nil {
+			return
+		}
+		if string(user[:ver[1]]) != p.username || string(pass) != p.password {
+			conn.Write([]byte{1, 1})
+			return
+		}
+		conn.Write([]byte{1, 0})
+	case requireAuth:
+		conn.Write([]byte{5, 0xFF})
+		return
+	case offers(0x00):
+		conn.Write([]byte{5, 0x00})
+	default:
+		conn.Write([]byte{5, 0xFF})
+		return
+	}
+
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(conn, req); err != nil || req[0] != 5 || req[1] != 1 {
+		return
+	}
+	r := &socks5Request{atyp: req[3]}
+	switch r.atyp {
+	case 0x01, 0x04:
+		b := make([]byte, 4)
+		if r.atyp == 0x04 {
+			b = make([]byte, 16)
+		}
+		if _, err := io.ReadFull(conn, b); err != nil {
+			return
+		}
+		r.host = net.IP(b).String()
+	case 0x03:
+		l := make([]byte, 1)
+		if _, err := io.ReadFull(conn, l); err != nil {
+			return
+		}
+		b := make([]byte, l[0])
+		if _, err := io.ReadFull(conn, b); err != nil {
+			return
+		}
+		r.host = string(b)
+	default:
+		return
+	}
+	pb := make([]byte, 2)
+	if _, err := io.ReadFull(conn, pb); err != nil {
+		return
+	}
+	r.port = int(binary.BigEndian.Uint16(pb))
+	p.mu.Lock()
+	p.last = r
+	p.mu.Unlock()
+
+	if p.neverReply {
+		io.Copy(io.Discard, conn)
+		return
+	}
+	if p.forceRep != 0 {
+		conn.Write([]byte{5, p.forceRep, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	addr := net.JoinHostPort(r.host, strconv.Itoa(r.port))
+	if o, ok := p.hostOverrides[r.host]; ok {
+		addr = o
+	}
+	target, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		conn.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer target.Close()
+
+	reply := append([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}, p.extraBytes...)
+	if _, err := conn.Write(reply); err != nil {
+		return
+	}
+	conn.SetReadDeadline(time.Time{})
+
+	done := make(chan struct{}, 2)
+	go func() { io.Copy(target, conn); done <- struct{}{} }()
+	go func() { io.Copy(conn, target); done <- struct{}{} }()
+	<-done
+}
+
+func TestLeafNodeSocks5ProxyConfigParsing(t *testing.T) {
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			configFile := createConfFile(t, fmt.Appendf(nil, `
+				leafnodes {
+					remotes = [
+						{
+							url: "nats://127.0.0.1:7422"
+							proxy {
+								url: "%s://proxy.example.com:1080"
+								username: "user"
+								password: "pass"
+								timeout: "10s"
+							}
+						}
+					]
+				}
+			`, scheme))
+			opts, err := ProcessConfigFile(configFile)
+			require_NoError(t, err)
+			require_Len(t, len(opts.LeafNode.Remotes), 1)
+			proxy := opts.LeafNode.Remotes[0].Proxy
+			require_Equal(t, proxy.URL, scheme+"://proxy.example.com:1080")
+			require_Equal(t, proxy.Username, "user")
+			require_Equal(t, proxy.Password, "pass")
+			require_Equal(t, proxy.Timeout, 10*time.Second)
+		})
+	}
+}
+
+func TestLeafNodeSocks5ProxyValidationProgrammatic(t *testing.T) {
+	long := strings.Repeat("a", 256)
+	for _, test := range []struct {
+		name  string
+		setup func(r *RemoteLeafOpts)
+		err   string
+	}{
+		{"socks5", func(r *RemoteLeafOpts) { r.Proxy.URL = "socks5://proxy.example.com:1080" }, _EMPTY_},
+		{"socks5h", func(r *RemoteLeafOpts) { r.Proxy.URL = "socks5h://proxy.example.com:1080" }, _EMPTY_},
+		{"socks5 with auth", func(r *RemoteLeafOpts) {
+			r.Proxy.URL = "socks5://proxy.example.com:1080"
+			r.Proxy.Username, r.Proxy.Password = "user", "pass"
+		}, _EMPTY_},
+		{"max length credentials", func(r *RemoteLeafOpts) {
+			r.Proxy.URL = "socks5://proxy.example.com:1080"
+			r.Proxy.Username, r.Proxy.Password = strings.Repeat("a", 255), strings.Repeat("b", 255)
+		}, _EMPTY_},
+		{"unsupported scheme", func(r *RemoteLeafOpts) { r.Proxy.URL = "ftp://proxy.example.com:21" }, "proxy URL scheme must be"},
+		{"socks5 with TLS config", func(r *RemoteLeafOpts) {
+			r.Proxy.URL = "socks5://proxy.example.com:1080"
+			r.Proxy.TLSConfig = &tls.Config{}
+		}, "requires an https proxy URL"},
+		{"username too long", func(r *RemoteLeafOpts) {
+			r.Proxy.URL = "socks5://proxy.example.com:1080"
+			r.Proxy.Username, r.Proxy.Password = long, "pass"
+		}, "255"},
+		{"password too long", func(r *RemoteLeafOpts) {
+			r.Proxy.URL = "socks5h://proxy.example.com:1080"
+			r.Proxy.Username, r.Proxy.Password = "user", long
+		}, "255"},
+		{"username without password", func(r *RemoteLeafOpts) {
+			r.Proxy.URL = "socks5://proxy.example.com:1080"
+			r.Proxy.Username = "user"
+		}, "must both be specified"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := &Options{}
+			remote := &RemoteLeafOpts{URLs: []*url.URL{{Scheme: "nats", Host: "127.0.0.1:7422"}}}
+			test.setup(remote)
+			opts.LeafNode.Remotes = []*RemoteLeafOpts{remote}
+			err := validateLeafNode(opts)
+			if test.err == _EMPTY_ {
+				require_NoError(t, err)
+				return
+			}
+			require_Error(t, err)
+			require_Contains(t, err.Error(), test.err)
+		})
+	}
+}
+
+func TestLeafNodeSocks5ProxyDialAddress(t *testing.T) {
+	for _, test := range []struct {
+		url      string
+		expected string
+	}{
+		{"socks5://proxy.example.com", "proxy.example.com:1080"},
+		{"socks5h://proxy.example.com", "proxy.example.com:1080"},
+		{"socks5://proxy.example.com:9050", "proxy.example.com:9050"},
+		{"socks5h://proxy.example.com:9050", "proxy.example.com:9050"},
+	} {
+		u, err := url.Parse(test.url)
+		require_NoError(t, err)
+		require_Equal(t, proxyDialAddress(u), test.expected)
+	}
+}
+
+// socks5RoundTrip writes a message through conn and expects it echoed back.
+func socks5RoundTrip(t *testing.T, conn net.Conn) {
+	t.Helper()
+	msg := []byte("hello through socks5")
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err := conn.Write(msg)
+	require_NoError(t, err)
+	buf := make([]byte, len(msg))
+	_, err = io.ReadFull(conn, buf)
+	require_NoError(t, err)
+	require_Equal(t, string(buf), string(msg))
+}
+
+func TestLeafNodeSocks5ProxyTunnelBasic(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	_, echoPort, err := net.SplitHostPort(echoAddr)
+	require_NoError(t, err)
+
+	proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+	proxy.hostOverrides = map[string]string{"localhost": echoAddr}
+	proxy.start()
+
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), "localhost:"+echoPort, 5*time.Second, _EMPTY_, _EMPTY_)
+	require_NoError(t, err)
+	defer conn.Close()
+
+	req := proxy.lastRequest()
+	require_NotNil(t, req)
+	require_Equal(t, req.atyp, byte(0x03))
+	require_Equal(t, req.host, "localhost")
+	require_Equal(t, strconv.Itoa(req.port), echoPort)
+	socks5RoundTrip(t, conn)
+}
+
+func TestLeafNodeSocks5ProxyTunnelIPLiterals(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		addr string
+		atyp byte
+		host string
+	}{
+		{"ipv4", "127.0.0.1:0", 0x01, "127.0.0.1"},
+		{"ipv6", "[::1]:0", 0x04, "::1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", test.addr)
+			if err != nil {
+				t.Skipf("Cannot listen on %s: %v", test.addr, err)
+			}
+			t.Cleanup(func() { l.Close() })
+			go func() {
+				for {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						io.Copy(c, c)
+					}()
+				}
+			}()
+
+			proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+			proxy.start()
+
+			conn, err := establishSOCKS5ProxyTunnel(proxy.url(), l.Addr().String(), 5*time.Second, _EMPTY_, _EMPTY_)
+			require_NoError(t, err)
+			defer conn.Close()
+
+			req := proxy.lastRequest()
+			require_NotNil(t, req)
+			require_Equal(t, req.atyp, test.atyp)
+			require_Equal(t, req.host, test.host)
+			socks5RoundTrip(t, conn)
+		})
+	}
+}
+
+func TestLeafNodeSocks5ProxyTunnelWithAuth(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	proxy := createTestSOCKS5Proxy(t, "user", "secret")
+	proxy.start()
+
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), echoAddr, 5*time.Second, "user", "secret")
+	require_NoError(t, err)
+	defer conn.Close()
+	socks5RoundTrip(t, conn)
+}
+
+func TestLeafNodeSocks5ProxyTunnelAuthRejected(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	proxy := createTestSOCKS5Proxy(t, "user", "secret")
+	proxy.start()
+
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), echoAddr, 5*time.Second, "user", "wrong")
+	if conn != nil {
+		conn.Close()
+	}
+	require_Error(t, err)
+	require_True(t, strings.HasPrefix(err.Error(), "socks5 proxy: "))
+	require_True(t, proxy.lastRequest() == nil)
+}
+
+func TestLeafNodeSocks5ProxyTunnelNoAcceptableAuth(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	proxy := createTestSOCKS5Proxy(t, "user", "secret")
+	proxy.start()
+
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), echoAddr, 5*time.Second, _EMPTY_, _EMPTY_)
+	if conn != nil {
+		conn.Close()
+	}
+	require_Error(t, err)
+	require_True(t, strings.HasPrefix(err.Error(), "socks5 proxy: "))
+	require_True(t, proxy.lastRequest() == nil)
+}
+
+func TestLeafNodeSocks5ProxyTunnelConnectFailure(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+	proxy.forceRep = 5
+	proxy.start()
+
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), echoAddr, 5*time.Second, _EMPTY_, _EMPTY_)
+	if conn != nil {
+		conn.Close()
+	}
+	require_Error(t, err)
+	require_Contains(t, err.Error(), "connection refused")
+}
+
+func TestLeafNodeSocks5ProxyTunnelTimeout(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+	proxy.neverReply = true
+	proxy.start()
+
+	start := time.Now()
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), echoAddr, 250*time.Millisecond, _EMPTY_, _EMPTY_)
+	elapsed := time.Since(start)
+	if conn != nil {
+		conn.Close()
+	}
+	require_Error(t, err)
+	require_True(t, elapsed < 3*time.Second)
+}
+
+func TestLeafNodeSocks5ProxyTunnelKeepsBufferedBytes(t *testing.T) {
+	echoAddr := startTestEchoServer(t)
+	proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+	proxy.extraBytes = []byte("INFO {}\r\n")
+	proxy.start()
+
+	conn, err := establishSOCKS5ProxyTunnel(proxy.url(), echoAddr, 5*time.Second, _EMPTY_, _EMPTY_)
+	require_NoError(t, err)
+	defer conn.Close()
+
+	buf := make([]byte, len(proxy.extraBytes))
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.ReadFull(conn, buf)
+	require_NoError(t, err)
+	require_Equal(t, string(buf), string(proxy.extraBytes))
+}
+
+func TestLeafNodeSocks5ProxyConnection(t *testing.T) {
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			hubConf := createConfFile(t, []byte(`
+				listen: "127.0.0.1:-1"
+				leafnodes { listen: "127.0.0.1:-1" }
+			`))
+			hub, hubOpts := RunServerWithConfig(hubConf)
+			defer hub.Shutdown()
+
+			proxy := createTestSOCKS5Proxy(t, "user", "secret")
+			proxy.start()
+
+			spokeConf := createConfFile(t, fmt.Appendf(nil, `
+				listen: "127.0.0.1:-1"
+				leafnodes {
+					reconnect_interval: "50ms"
+					remotes = [
+						{
+							url: "nats://127.0.0.1:%d"
+							proxy {
+								url: "%s://127.0.0.1:%d"
+								username: "user"
+								password: "secret"
+								timeout: 5s
+							}
+						}
+					]
+				}
+			`, hubOpts.LeafNode.Port, scheme, proxy.port))
+			spoke, _ := RunServerWithConfig(spokeConf)
+			defer spoke.Shutdown()
+
+			checkLeafNodeConnected(t, spoke)
+			checkLeafNodeConnected(t, hub)
+
+			req := proxy.lastRequest()
+			require_NotNil(t, req)
+			require_Equal(t, req.port, hubOpts.LeafNode.Port)
+		})
+	}
+}
+
+func TestLeafNodeSocks5ProxyTLSConnection(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: "127.0.0.1:-1"
+		leafnodes {
+			listen: "127.0.0.1:-1"
+			tls {
+				cert_file: "../test/configs/certs/server-cert.pem"
+				key_file: "../test/configs/certs/server-key.pem"
+				ca_file: "../test/configs/certs/ca.pem"
+				timeout: 5
+			}
+		}
+	`))
+	hub, hubOpts := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+	proxy.start()
+
+	spokeConf := createConfFile(t, fmt.Appendf(nil, `
+		listen: "127.0.0.1:-1"
+		leafnodes {
+			reconnect_interval: "50ms"
+			remotes = [
+				{
+					url: "tls://127.0.0.1:%d"
+					tls { ca_file: "../test/configs/certs/ca.pem" }
+					proxy {
+						url: "%s"
+						timeout: 5s
+					}
+				}
+			]
+		}
+	`, hubOpts.LeafNode.Port, proxy.url()))
+	spoke, _ := RunServerWithConfig(spokeConf)
+	defer spoke.Shutdown()
+
+	checkLeafNodeConnected(t, spoke)
+	checkLeafNodeConnected(t, hub)
+	require_NotNil(t, proxy.lastRequest())
+}
+
+type testFailingResolver struct {
+	calls atomic.Int32
+}
+
+func (r *testFailingResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	r.calls.Add(1)
+	return nil, errors.New("lookup failed")
+}
+
+func runLeafNodeSpokeWithProxy(t *testing.T, hubPort int, remoteHost, proxyURL string, resolver netResolver) *Server {
+	t.Helper()
+	u, err := url.Parse(fmt.Sprintf("nats://%s:%d", remoteHost, hubPort))
+	require_NoError(t, err)
+
+	o := DefaultOptions()
+	o.Host = "127.0.0.1"
+	o.Port = -1
+	o.LeafNode.Port = 0
+	o.LeafNode.ReconnectInterval = 50 * time.Millisecond
+	o.LeafNode.resolver = resolver
+	remote := &RemoteLeafOpts{URLs: []*url.URL{u}}
+	remote.Proxy.URL = proxyURL
+	o.LeafNode.Remotes = []*RemoteLeafOpts{remote}
+	s := RunServer(o)
+	t.Cleanup(s.Shutdown)
+	return s
+}
+
+func TestLeafNodeSocks5ProxyHostnameResolution(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: "127.0.0.1:-1"
+		leafnodes { listen: "127.0.0.1:-1" }
+	`))
+	hub, hubOpts := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	hubAddr := fmt.Sprintf("127.0.0.1:%d", hubOpts.LeafNode.Port)
+	const name = "hub.leaf-proxy-test.invalid"
+
+	t.Run("socks5h hostname is resolved by the proxy", func(t *testing.T) {
+		proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+		proxy.hostOverrides = map[string]string{name: hubAddr}
+		proxy.start()
+
+		resolver := &testFailingResolver{}
+		spoke := runLeafNodeSpokeWithProxy(t, hubOpts.LeafNode.Port, name, "socks5h://"+proxy.addr(), resolver)
+
+		checkLeafNodeConnected(t, spoke)
+		req := proxy.lastRequest()
+		require_NotNil(t, req)
+		require_Equal(t, req.atyp, byte(0x03))
+		require_Equal(t, req.host, name)
+		require_Equal(t, resolver.calls.Load(), int32(0))
+	})
+
+	t.Run("socks5 hostname is resolved locally", func(t *testing.T) {
+		proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+		proxy.start()
+
+		spoke := runLeafNodeSpokeWithProxy(t, hubOpts.LeafNode.Port, name, "socks5://"+proxy.addr(), &testLoopbackResolver{})
+
+		checkLeafNodeConnected(t, spoke)
+		req := proxy.lastRequest()
+		require_NotNil(t, req)
+		require_Equal(t, req.atyp, byte(0x01))
+		require_Equal(t, req.host, "127.0.0.1")
+		require_Equal(t, req.port, hubOpts.LeafNode.Port)
+	})
+
+	t.Run("socks5 does not reach the proxy when the local lookup fails", func(t *testing.T) {
+		proxy := createTestSOCKS5Proxy(t, _EMPTY_, _EMPTY_)
+		proxy.hostOverrides = map[string]string{name: hubAddr}
+		proxy.start()
+
+		resolver := &testFailingResolver{}
+		spoke := runLeafNodeSpokeWithProxy(t, hubOpts.LeafNode.Port, name, "socks5://"+proxy.addr(), resolver)
+
+		checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+			if resolver.calls.Load() < 2 {
+				return errors.New("lookup not retried yet")
+			}
+			return nil
+		})
+		require_Equal(t, spoke.NumLeafNodes(), 0)
+		require_True(t, proxy.lastRequest() == nil)
+	})
+}
+
+func TestLeafNodeHttpProxyResolvesRemoteLocally(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: "127.0.0.1:-1"
+		leafnodes { listen: "127.0.0.1:-1" }
+	`))
+	hub, hubOpts := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	proxy := createTestHTTPProxy(_EMPTY_, _EMPTY_)
+	proxy.start()
+	defer proxy.stop()
+
+	resolver := &testFailingResolver{}
+	spoke := runLeafNodeSpokeWithProxy(t, hubOpts.LeafNode.Port, "hub.leaf-proxy-test.invalid", proxy.url(), resolver)
+
+	checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
+		if resolver.calls.Load() < 2 {
+			return errors.New("lookup not retried yet")
+		}
+		return nil
+	})
+	require_Equal(t, spoke.NumLeafNodes(), 0)
 }

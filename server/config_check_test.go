@@ -2428,7 +2428,7 @@ func TestConfigCheck(t *testing.T) {
 					]
 				}
 			`,
-			err:       errors.New("proxy URL scheme must be http or https, got: ftp"),
+			err:       errors.New("proxy URL scheme must be http, https, socks5 or socks5h, got: ftp"),
 			errorLine: 6,
 			errorPos:  8,
 		},
